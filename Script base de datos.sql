@@ -7,7 +7,7 @@ USE tiendita;
 SET NAMES utf8mb4;
 
 -- ------------------------------------------------------------------------------
--- 1. TABLAS DEL ESQUEMA
+-- 1. TABLAS DEL ESQUEMA (CON LLAVES FORÁNEAS E ÍNDICES)
 -- ------------------------------------------------------------------------------
 
 CREATE TABLE proveedores (
@@ -139,10 +139,9 @@ BEGIN
 END$$
 
 -- ------------------------------------------------------------------------------
--- 3. TRIGGERS DE INTEGRIDAD, STOCK AUTOMÁTICO Y CONTROL ANTI-PÉRDIDA
+-- 3. TRIGGERS (INTEGRIDAD, INVENTARIO AUTOMÁTICO Y CONTROL ANTI-PÉRDIDA)
 -- ------------------------------------------------------------------------------
 
--- 3.1 Productos: impide costos/inventarios negativos y prohíbe Precio < Costo
 CREATE TRIGGER trg_productos_before_insert
 BEFORE INSERT ON Productos
 FOR EACH ROW
@@ -179,7 +178,6 @@ BEGIN
     END IF;
 END$$
 
--- 3.2 Ventas: valida stock/estatus/margen, calcula Subtotal oficial y descuenta inventario
 CREATE TRIGGER trg_ventas_before_insert
 BEFORE INSERT ON Ventas
 FOR EACH ROW
@@ -222,7 +220,6 @@ BEGIN
     END IF;
 END$$
 
--- 3.3 Compras: impide comprar por encima del precio de venta, calcula Subtotal y suma inventario
 CREATE TRIGGER trg_compras_before_insert
 BEFORE INSERT ON Compras
 FOR EACH ROW
@@ -236,7 +233,7 @@ BEGIN
     SELECT Precio INTO v_precio FROM Productos WHERE IdProducto = NEW.ProductoId;
 
     IF NEW.Costo > v_precio THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Compra bloqueada: el costo supera el precio de venta vigente. Actualiza primero el precio del producto.';
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Compra bloqueada: el costo supera el precio de venta vigente.';
     END IF;
 
     SET NEW.Subtotal = ROUND(NEW.Cantidad * NEW.Costo, 2);
@@ -253,7 +250,6 @@ BEGIN
     END IF;
 END$$
 
--- 3.4 Devoluciones: reingresa automáticamente las unidades devueltas al inventario
 CREATE TRIGGER trg_devoluciones_after_insert
 AFTER INSERT ON devoluciones
 FOR EACH ROW
@@ -328,7 +324,146 @@ FROM Productos p
 WHERE p.Estatus = 'Activo'$$
 
 -- ------------------------------------------------------------------------------
--- 5. PROCEDIMIENTOS ALMACENADOS (STORED PROCEDURES)
+-- 5. PROCEDIMIENTOS CRUD SOBRE LA BASE DE DATOS
+-- ------------------------------------------------------------------------------
+
+-- CREATE (Alta de producto)
+CREATE PROCEDURE sp_crud_producto_crear(
+    IN p_nombre VARCHAR(100),
+    IN p_costo DECIMAL(10,2),
+    IN p_precio DECIMAL(10,2),
+    IN p_inventario INT,
+    IN p_proveedor_id INT,
+    IN p_categoria_id INT
+)
+BEGIN
+    INSERT INTO Productos (Nombre, Costo, Precio, Inventario, ProveedorId, CategoriaId, Estatus)
+    VALUES (p_nombre, p_costo, p_precio, p_inventario, p_proveedor_id, p_categoria_id, 'Activo');
+    SELECT LAST_INSERT_ID() AS NuevoIdProducto;
+END$$
+
+-- READ (Consulta de productos con filtro opcional)
+CREATE PROCEDURE sp_crud_producto_leer(IN p_buscar VARCHAR(100))
+BEGIN
+    SELECT p.*, COALESCE(c.Descripcion, 'Sin categoría') AS Categoria,
+           COALESCE(pr.nombre, 'Sin proveedor') AS Proveedor
+    FROM Productos p
+    LEFT JOIN categorias c ON c.IdCategoria = p.CategoriaId
+    LEFT JOIN proveedores pr ON pr.IdProveedor = p.ProveedorId
+    WHERE p_buscar IS NULL OR p_buscar = '' OR p.Nombre LIKE CONCAT('%', p_buscar, '%')
+    ORDER BY p.Estatus ASC, p.Nombre ASC;
+END$$
+
+-- UPDATE (Modificación de producto)
+CREATE PROCEDURE sp_crud_producto_actualizar(
+    IN p_id INT,
+    IN p_nombre VARCHAR(100),
+    IN p_costo DECIMAL(10,2),
+    IN p_precio DECIMAL(10,2),
+    IN p_inventario INT,
+    IN p_proveedor_id INT,
+    IN p_categoria_id INT
+)
+BEGIN
+    UPDATE Productos
+       SET Nombre = p_nombre,
+           Costo = p_costo,
+           Precio = p_precio,
+           Inventario = p_inventario,
+           ProveedorId = p_proveedor_id,
+           CategoriaId = p_categoria_id
+     WHERE IdProducto = p_id;
+END$$
+
+-- DELETE lógico (Baja lógica para preservar integridad referencial en Ventas/Compras)
+CREATE PROCEDURE sp_crud_producto_baja_logica(IN p_id INT)
+BEGIN
+    UPDATE Productos SET Estatus = 'Inactivo' WHERE IdProducto = p_id;
+END$$
+
+-- ------------------------------------------------------------------------------
+-- 6. PROCEDIMIENTOS CON TRANSACCIONES ACID (START TRANSACTION / COMMIT / ROLLBACK)
+-- ------------------------------------------------------------------------------
+
+CREATE PROCEDURE sp_registrar_venta_tx(
+    IN p_nota VARCHAR(100),
+    IN p_producto_id INT,
+    IN p_cantidad INT
+)
+BEGIN
+    DECLARE v_stock INT;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    START TRANSACTION;
+        -- Bloqueo pesimista de fila para evitar sobreventa concurrente
+        SELECT Inventario INTO v_stock
+          FROM Productos
+         WHERE IdProducto = p_producto_id
+         FOR UPDATE;
+
+        -- Los triggers trg_ventas_before_insert y trg_ventas_after_insert validan y descuentan stock
+        INSERT INTO Ventas (Nota, Fecha, ProductoId, Cantidad, Subtotal, Estatus)
+        VALUES (p_nota, CURDATE(), p_producto_id, p_cantidad, 0.00, 'Activo');
+    COMMIT;
+END$$
+
+CREATE PROCEDURE sp_registrar_devolucion_tx(
+    IN p_venta_id INT,
+    IN p_cantidad INT,
+    IN p_motivo VARCHAR(255),
+    IN p_usuario_id INT
+)
+BEGIN
+    DECLARE v_nota VARCHAR(100);
+    DECLARE v_producto_id INT;
+    DECLARE v_cant_actual INT;
+    DECLARE v_sub_actual DECIMAL(10,2);
+    DECLARE v_estatus VARCHAR(20);
+    DECLARE v_reembolso DECIMAL(10,2);
+
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    START TRANSACTION;
+        SELECT Nota, ProductoId, Cantidad, Subtotal, Estatus
+          INTO v_nota, v_producto_id, v_cant_actual, v_sub_actual, v_estatus
+          FROM Ventas
+         WHERE IdVentas = p_venta_id
+         FOR UPDATE;
+
+        IF v_estatus <> 'Activo' THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'La venta ya fue devuelta o cancelada.';
+        END IF;
+        IF p_cantidad <= 0 OR p_cantidad > v_cant_actual THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cantidad a devolver inválida.';
+        END IF;
+
+        IF p_cantidad = v_cant_actual THEN
+            SET v_reembolso = v_sub_actual;
+            UPDATE Ventas SET Estatus = 'Inactivo' WHERE IdVentas = p_venta_id;
+        ELSE
+            SET v_reembolso = ROUND((v_sub_actual / v_cant_actual) * p_cantidad, 2);
+            UPDATE Ventas
+               SET Cantidad = Cantidad - p_cantidad,
+                   Subtotal = Subtotal - v_reembolso
+             WHERE IdVentas = p_venta_id;
+        END IF;
+
+        -- trg_devoluciones_after_insert reingresa el stock automáticamente
+        INSERT INTO devoluciones (VentaId, Nota, ProductoId, Cantidad, MontoReembolso, Motivo, UsuarioId)
+        VALUES (p_venta_id, v_nota, v_producto_id, p_cantidad, v_reembolso, p_motivo, p_usuario_id);
+    COMMIT;
+END$$
+
+-- ------------------------------------------------------------------------------
+-- 7. PROCEDIMIENTOS ANALÍTICOS (CONSULTAS DE ADMINISTRADOR)
 -- ------------------------------------------------------------------------------
 
 CREATE PROCEDURE sp_mejores_productos(
@@ -361,32 +496,6 @@ BEGIN
     LIMIT p_limite;
 END$$
 
-CREATE PROCEDURE sp_utilidad_por_producto(
-    IN p_producto_id INT,
-    IN p_inicio DATE,
-    IN p_fin DATE
-)
-BEGIN
-    SELECT
-        p.IdProducto,
-        p.Nombre,
-        p.Costo,
-        p.Precio,
-        fn_utilidad_unitaria(p.Precio, p.Costo) AS UtilidadUnitaria,
-        fn_margen_porcentaje(p.Precio, p.Costo) AS MargenPct,
-        COALESCE(SUM(v.Cantidad), 0) AS UnidadesVendidas,
-        COALESCE(SUM(v.Subtotal), 0) AS Ingresos,
-        COALESCE(SUM(p.Costo * v.Cantidad), 0) AS CostoVendido,
-        COALESCE(SUM(fn_utilidad_unitaria(p.Precio, p.Costo) * v.Cantidad), 0) AS UtilidadTotal
-    FROM Productos p
-    LEFT JOIN Ventas v
-      ON v.ProductoId = p.IdProducto
-     AND v.Estatus = 'Activo'
-     AND v.Fecha BETWEEN p_inicio AND p_fin
-    WHERE p.IdProducto = p_producto_id
-    GROUP BY p.IdProducto, p.Nombre, p.Costo, p.Precio;
-END$$
-
 CREATE PROCEDURE sp_resumen_financiero_periodo(
     IN p_inicio DATE,
     IN p_fin DATE
@@ -412,7 +521,28 @@ END$$
 DELIMITER ;
 
 -- ------------------------------------------------------------------------------
--- 6. DATOS DE PRUEBA (PASAN AUTOMÁTICAMENTE POR TODOS LOS TRIGGERS)
+-- 8. MANEJO DE USUARIOS Y PRIVILEGIOS A NIVEL MOTOR MYSQL (DCL)
+-- ------------------------------------------------------------------------------
+
+CREATE USER IF NOT EXISTS 'tiendita_admin'@'localhost' IDENTIFIED BY 'AdminTiendita#2026';
+CREATE USER IF NOT EXISTS 'tiendita_ayudante'@'localhost' IDENTIFIED BY 'AyudanteTiendita#2026';
+
+-- Administrador: control total sobre la BD tiendita
+GRANT ALL PRIVILEGES ON tiendita.* TO 'tiendita_admin'@'localhost';
+
+-- Ayudante: principio de mínimo privilegio (solo consulta catálogo, vende y procesa devoluciones)
+REVOKE ALL PRIVILEGES ON tiendita.* FROM 'tiendita_ayudante'@'localhost';
+GRANT SELECT ON tiendita.categorias TO 'tiendita_ayudante'@'localhost';
+GRANT SELECT, UPDATE (Inventario) ON tiendita.Productos TO 'tiendita_ayudante'@'localhost';
+GRANT SELECT, INSERT, UPDATE ON tiendita.Ventas TO 'tiendita_ayudante'@'localhost';
+GRANT SELECT, INSERT ON tiendita.devoluciones TO 'tiendita_ayudante'@'localhost';
+GRANT EXECUTE ON PROCEDURE tiendita.sp_registrar_venta_tx TO 'tiendita_ayudante'@'localhost';
+GRANT EXECUTE ON PROCEDURE tiendita.sp_registrar_devolucion_tx TO 'tiendita_ayudante'@'localhost';
+
+FLUSH PRIVILEGES;
+
+-- ------------------------------------------------------------------------------
+-- 9. DATOS INICIALES DE PRUEBA 
 -- ------------------------------------------------------------------------------
 
 INSERT INTO proveedores (nombre, rfc, telefono, estatus, contacto, Correo) VALUES
@@ -421,11 +551,7 @@ INSERT INTO proveedores (nombre, rfc, telefono, estatus, contacto, Correo) VALUE
 ('Lácteos y Panadería San José', 'LPS051103EF3', '5552468135', 'Activo', 'Miguel Ángel Ruiz', 'contacto@sanjose.mx');
 
 INSERT INTO categorias (Descripcion) VALUES
-('Bebidas'),
-('Abarrotes Básicos'),
-('Lácteos y Huevo'),
-('Botanas y Dulces'),
-('Limpieza del Hogar');
+('Bebidas'), ('Abarrotes Básicos'), ('Lácteos y Huevo'), ('Botanas y Dulces'), ('Limpieza del Hogar');
 
 INSERT INTO empleados (
     Nombre, RFC, Sueldo, Telefono, Calle, No_ext, No_int,
@@ -434,12 +560,11 @@ INSERT INTO empleados (
 ('Roberto Hernández López', 'HELR850410H01', 12000.00, '5511223344', 'Av. Hidalgo', '45', NULL, 'Centro', 'Ciudad de México', '06000', 'CDMX', '2024-01-15', NULL, '12345678901', 'admin@mitiendita.mx', 'Completo'),
 ('Sofía Ramírez Cruz', 'RACS990922M02', 7500.00, '5599887766', 'Calle Juárez', '18', 'B', 'San Pedro', 'Ciudad de México', '06020', 'CDMX', '2025-02-01', NULL, '98765432109', 'ayudante@mitiendita.mx', 'Matutino');
 
--- Credenciales iniciales (BCRYPT $2y$10$): admin / admin123  |  ayudante / tienda123
+-- Usuarios de aplicación (BCRYPT $2y$10$): admin / admin123  |  ayudante / tienda123
 INSERT INTO usuarios (EmpleadoId, Username, PasswordHash, Rol, Estatus) VALUES
 (1, 'admin',    '$2y$10$IbbO57noMm1zl1WFnvhWqu4Mh0rb/Ed54Xdyy8adHLs6IjvAgsk0W', 'Administrador', 'Activo'),
 (2, 'ayudante', '$2y$10$7pIqknwUD5csjEmYc.0veeDe1UkuibZVNzqF4Tg.M5qlgHJl83Kbe', 'Ayudante',      'Activo');
 
--- Catálogo inicial (todos cumplen Precio >= Costo)
 INSERT INTO Productos (Nombre, Costo, Precio, Inventario, ProveedorId, CategoriaId, Estatus) VALUES
 ('Refresco Cola 600 ml',      13.50, 19.00, 22, 2, 1, 'Activo'),
 ('Agua Natural 1 L',           8.00, 13.00,  9, 2, 1, 'Activo'),
@@ -452,14 +577,12 @@ INSERT INTO Productos (Nombre, Costo, Precio, Inventario, ProveedorId, Categoria
 ('Papas Fritas Saladas 45 g', 12.00, 18.00, 28, 1, 4, 'Activo'),
 ('Detergente en Polvo 1 kg',  29.00, 39.50,  2, 1, 5, 'Activo');
 
--- Compras a proveedores (trg_compras_after_insert suma el stock automáticamente)
 INSERT INTO Compras (Nota, Fecha, ProductoId, Cantidad, Costo, Subtotal, Estatus) VALUES
 ('CMP-DEMO-0001', DATE_SUB(CURDATE(), INTERVAL 3 DAY), 1, 24, 13.50, 0.00, 'Activo'),
 ('CMP-DEMO-0001', DATE_SUB(CURDATE(), INTERVAL 3 DAY), 2, 24,  8.00, 0.00, 'Activo'),
 ('CMP-DEMO-0002', DATE_SUB(CURDATE(), INTERVAL 1 DAY), 6, 15, 24.00, 0.00, 'Activo'),
 ('CMP-DEMO-0002', DATE_SUB(CURDATE(), INTERVAL 1 DAY), 8, 10, 34.00, 0.00, 'Activo');
 
--- Ventas (trg_ventas_before_insert calcula Subtotal y trg_ventas_after_insert descuenta stock)
 INSERT INTO Ventas (Nota, Fecha, ProductoId, Cantidad, Subtotal, Estatus) VALUES
 ('VTA-DEMO-0001', CURDATE(), 1, 4, 0.00, 'Activo'),
 ('VTA-DEMO-0001', CURDATE(), 9, 3, 0.00, 'Activo'),
@@ -471,17 +594,3 @@ INSERT INTO Ventas (Nota, Fecha, ProductoId, Cantidad, Subtotal, Estatus) VALUES
 ('VTA-DEMO-0005', DATE_SUB(CURDATE(), INTERVAL 2 DAY), 6, 3, 0.00, 'Activo'),
 ('VTA-DEMO-0005', DATE_SUB(CURDATE(), INTERVAL 2 DAY), 8, 2, 0.00, 'Activo');
 
--- ------------------------------------------------------------------------------
--- 7. CONSULTAS DE DEMOSTRACIÓN PARA EL PROFESOR (DESCOMENTAR PARA PROBAR)
--- ------------------------------------------------------------------------------
--- SELECT * FROM vw_utilidad_productos;
--- SELECT * FROM vw_ventas_diarias;
--- SELECT * FROM vw_stock_bajo;
--- SELECT * FROM vw_inventario_valorizado;
--- CALL sp_mejores_productos(DATE_SUB(CURDATE(), INTERVAL 30 DAY), CURDATE(), 5, 'utilidad');
--- CALL sp_utilidad_por_producto(1, DATE_SUB(CURDATE(), INTERVAL 30 DAY), CURDATE());
--- CALL sp_resumen_financiero_periodo(DATE_SUB(CURDATE(), INTERVAL 30 DAY), CURDATE());
---
--- Prueba de Trigger anti-pérdida (debe lanzar error SQLSTATE 45000):
--- INSERT INTO Productos (Nombre, Costo, Precio, Inventario, ProveedorId, CategoriaId)
--- VALUES ('Prueba Perdida', 50.00, 40.00, 10, 1, 1);
